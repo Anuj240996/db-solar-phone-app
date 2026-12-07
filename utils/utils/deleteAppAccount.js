@@ -1,8 +1,11 @@
 const pool = require('../database/db');
 
 /**
- * Permanently delete a user_app mobile account and unlink web customer link/Doc fields.
- * @returns {{ success: true, deletedUserId: number, unlinkedCustomers: number } | { errorStatus: number, message: string }}
+ * Permanently delete a consumer mobile app account (user_app) and related
+ * mobile-ecosystem personal data only.
+ *
+ * Store-policy compliant: does NOT modify web application customer records
+ * (customer / view_all_cust link status, Doc fields, CRM leads, etc.).
  */
 async function deleteAppAccountById(appUserId, { reason = '', feedback = '' } = {}) {
   const id = parseInt(appUserId, 10);
@@ -37,31 +40,16 @@ async function deleteAppAccountById(appUserId, { reason = '', feedback = '' } = 
       )
     `);
 
-    const custRes = await client.query(
-      `SELECT cust_id FROM customer WHERE new_customer_id = $1`,
-      [id]
-    );
-    const clearedIds = custRes.rows
-      .map((r) => parseInt(r.cust_id, 10))
-      .filter((n) => !Number.isNaN(n));
-
-    if (clearedIds.length) {
-      await client.query(
-        `UPDATE customer
-         SET new_customer_id = NULL,
-             mobile_app_password = NULL,
-             mobile_app_linked_at = NULL,
-             mobile_app_linked_username = NULL
-         WHERE new_customer_id = $1`,
-        [id]
-      );
-    }
-
+    // Mobile-only link table used by QR / verify-fetch in the phone app.
     await client.query(`DELETE FROM app_auth_links WHERE app_user_id = $1`, [id]).catch(() => {});
-    await client
-      .query(`UPDATE leads_lead SET user_app_id = NULL WHERE user_app_id = $1`, [id])
-      .catch(() => {});
 
+    // Growatt credentials saved from the mobile app for this user id.
+    await client.query(`DELETE FROM growatt_credentials WHERE user_id = $1`, [id]).catch(() => {});
+
+    // Support queries submitted from the mobile app.
+    await client.query(`DELETE FROM app_support_queries WHERE app_user_id = $1`, [id]).catch(() => {});
+
+    // Audit log (no web customer IDs — web records are intentionally untouched).
     await client.query(
       `INSERT INTO account_deletion_log
          (user_app_id, email, phone, name, reason, feedback, cleared_customer_ids)
@@ -73,17 +61,18 @@ async function deleteAppAccountById(appUserId, { reason = '', feedback = '' } = 
         appUser.name || null,
         reason || null,
         feedback || null,
-        clearedIds,
+        [],
       ]
     );
 
+    // Permanently remove the mobile login account.
     await client.query(`DELETE FROM user_app WHERE id = $1`, [id]);
     await client.query('COMMIT');
 
     return {
       success: true,
       deletedUserId: id,
-      unlinkedCustomers: clearedIds.length,
+      unlinkedCustomers: 0,
     };
   } catch (error) {
     try {
@@ -138,7 +127,7 @@ async function handleDeleteAccountRequest(req, res) {
     message: 'Your DB Solar mobile account has been permanently deleted.',
     data: {
       deletedUserId: result.deletedUserId,
-      unlinkedCustomers: result.unlinkedCustomers,
+      scope: 'mobile_app_only',
     },
   });
 }
